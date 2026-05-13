@@ -1,0 +1,116 @@
+{
+  "id": 75802752203,
+  "run_id": 25804344082,
+  "workflow_name": "Deploy static content to Pages",
+  "head_branch": "main",
+  "run_url": "https://api.github.com/repos/loriyang9/5.-file-compressor/actions/runs/25804344082",
+  "run_attempt": 1,
+  "node_id": "CR_kwDOScbz5M8AAAARpjI0yw",
+  "head_sha": "6be709871a77e415b10f451380337999b70f3dc1",
+  "url": "https://api.github.com/repos/loriyang9/5.-file-compressor/actions/jobs/75802752203",
+  "html_url": "https://github.com/loriyang9/5.-file-compressor/actions/runs/25804344082/job/75802752203",
+  "status": "completed",
+  "conclusion": "failure",
+  "created_at": "2026-05-13T14:06:40Z",
+  "started_at": "2026-05-13T14:06:51Z",
+  "completed_at": "2026-05-13T14:07:01Z",
+  "name": "deploy",
+  "steps": [
+    {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 1,
+      "started_at": "2026-05-13T14:06:51Z",
+      "completed_at": "2026-05-13T14:06:53Z"
+    },
+    {
+      "name": "Checkout",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 2,
+      "started_at": "2026-05-13T14:06:53Z",
+      "completed_at": "2026-05-13T14:06:54Z"
+    },
+    {
+      "name": "Set up Node",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 3,
+      "started_at": "2026-05-13T14:06:54Z",
+      "completed_at": "2026-05-13T14:06:57Z"
+    },
+    {
+      "name": "Install dependencies",
+      "status": "completed",
+      "conclusion": "failure",
+      "number": 4,
+      "started_at": "2026-05-13T14:06:57Z",
+      "completed_at": "2026-05-13T14:06:59Z"
+    },
+    {
+      "name": "Build",
+      "status": "completed",
+      "conclusion": "skipped",
+      "number": 5,
+      "started_at": "2026-05-13T14:06:59Z",
+      "completed_at": "2026-05-13T14:06:59Z"
+    },
+    {
+      "name": "Setup Pages",
+      "status": "completed",
+      "conclusion": "skipped",
+      "number": 6,
+      "started_at": "2026-05-13T14:06:59Z",
+      "completed_at": "2026-05-13T14:06:59Z"
+    },
+    {
+      "name": "Upload artifact",
+      "status": "completed",
+      "conclusion": "skipped",
+      "number": 7,
+      "started_at": "2026-05-13T14:06:59Z",
+      "completed_at": "2026-05-13T14:06:59Z"
+    },
+    {
+      "name": "Deploy to GitHub Pages",
+      "status": "completed",
+      "conclusion": "skipped",
+      "number": 8,
+      "started_at": "2026-05-13T14:06:59Z",
+      "completed_at": "2026-05-13T14:06:59Z"
+    },
+    {
+      "name": "Post Set up Node",
+      "status": "completed",
+      "conclusion": "skipped",
+      "number": 15,
+      "started_at": "2026-05-13T14:06:59Z",
+      "completed_at": "2026-05-13T14:06:59Z"
+    },
+    {
+      "name": "Post Checkout",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 16,
+      "started_at": "2026-05-13T14:06:59Z",
+      "completed_at": "2026-05-13T14:06:59Z"
+    },
+    {
+      "name": "Complete job",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 17,
+      "started_at": "2026-05-13T14:06:59Z",
+      "completed_at": "2026-05-13T14:06:59Z"
+    }
+  ],
+  "check_run_url": "https://api.github.com/repos/loriyang9/5.-file-compressor/check-runs/75802752203",
+  "labels": [
+    "ubuntu-latest"
+  ],
+  "runner_id": 1000000148,
+  "runner_name": "GitHub Actions 1000000148",
+  "runner_group_id": 0,
+  "runner_group_name": "GitHub Actions"
+}
