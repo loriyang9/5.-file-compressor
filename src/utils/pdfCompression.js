@@ -11,17 +11,26 @@ const canvasToBlob = (canvas, quality) => new Promise((resolve, reject) => {
   );
 });
 
-const compressImageBlob = (blob, quality, scale) => {
+/**
+ * Re-encode a JPEG blob at a lower quality, preserving original dimensions.
+ * Keeping original dimensions is critical: the PDF page content stream references
+ * images via a transformation matrix tied to the original Width/Height.
+ * If we shrink the image pixels but the page still draws it at the old size,
+ * renderers (especially server-side ones used for cloud storage thumbnails)
+ * will stretch, tile, or corrupt the preview.
+ */
+const reencodeJpegBlob = (blob, quality) => {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(blob);
     const img = new Image();
     img.onload = async () => {
       URL.revokeObjectURL(url);
+      // Keep original dimensions – only reduce JPEG quality
       const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.floor(img.width * scale));
-      canvas.height = Math.max(1, Math.floor(img.height * scale));
+      canvas.width = img.width;
+      canvas.height = img.height;
       const ctx = canvas.getContext('2d');
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0);
       try {
         const result = await canvasToBlob(canvas, quality);
         resolve(result);
@@ -51,8 +60,8 @@ export const compressPdf = async (file, level) => {
     pdfDoc.setCreator('');
 
     if (level === 'medium' || level === 'extreme') {
+      // Only adjust JPEG quality – NO dimension scaling
       const quality = level === 'extreme' ? 0.3 : 0.6;
-      const scale = level === 'extreme' ? 0.5 : 0.8;
 
       const enumerateObjects = pdfDoc.context.enumerateIndirectObjects();
       
@@ -84,13 +93,14 @@ export const compressPdf = async (file, level) => {
                 let compressedBlob;
 
                 if (isJpeg) {
+                  // Re-encode JPEG at lower quality, same dimensions
                   const bytes = pdfObject.contents;
                   const blob = new Blob([bytes], { type: 'image/jpeg' });
-                  compressedBlob = await compressImageBlob(blob, quality, scale);
+                  compressedBlob = await reencodeJpegBlob(blob, quality);
                 } else if (isFlate) {
-                  // Attempt to decode FlateDecode to raw pixels and compress
+                  // Decode FlateDecode to raw pixels, then encode as JPEG
+                  // at original dimensions (no scaling!)
                   const colorSpaceObj = dict.lookup(PDFName.of('ColorSpace'));
-                  // Some ColorSpaces are arrays like [/ICCBased, <ref>]
                   let colorSpace = colorSpaceObj;
                   if (colorSpaceObj && colorSpaceObj.constructor.name === 'PDFArray') {
                     colorSpace = colorSpaceObj.lookup(0);
@@ -127,47 +137,35 @@ export const compressPdf = async (file, level) => {
                       }
                     }
                     
+                    // Render at original dimensions – critical for PDF compatibility
                     const imageData = new ImageData(rgba, width, height);
-                    const tempCanvas = document.createElement('canvas');
-                    tempCanvas.width = width;
-                    tempCanvas.height = height;
-                    tempCanvas.getContext('2d').putImageData(imageData, 0, 0);
+                    const canvas = document.createElement('canvas');
+                    canvas.width = width;
+                    canvas.height = height;
+                    canvas.getContext('2d').putImageData(imageData, 0, 0);
                     
-                    const destCanvas = document.createElement('canvas');
-                    destCanvas.width = Math.max(1, Math.floor(width * scale));
-                    destCanvas.height = Math.max(1, Math.floor(height * scale));
-                    const destCtx = destCanvas.getContext('2d');
-                    destCtx.drawImage(tempCanvas, 0, 0, destCanvas.width, destCanvas.height);
-                    
-                    compressedBlob = await canvasToBlob(destCanvas, quality);
+                    compressedBlob = await canvasToBlob(canvas, quality);
                   }
                 }
 
                 if (compressedBlob) {
                   const compressedBytes = new Uint8Array(await compressedBlob.arrayBuffer());
                   
-                  // Only replace if it saves space OR if we converted Flate to JPEG (usually massive savings)
-                  // But we strictly check the byte length to avoid bloating
+                  // Only replace if it actually saves space
                   if (compressedBytes.length < pdfObject.contents.length) {
                     pdfObject.contents = compressedBytes;
                     pdfObject.dict.set(PDFName.of('Length'), pdfDoc.context.obj(compressedBytes.length));
                     
-                    // If it was FlateDecode, it's now a JPEG
+                    // If it was FlateDecode, update filter to DCTDecode (JPEG)
                     if (isFlate) {
                       pdfObject.dict.set(PDFName.of('Filter'), PDFName.of('DCTDecode'));
                       pdfObject.dict.delete(PDFName.of('DecodeParms'));
-                      // Note: we converted ColorSpace to DeviceRGB in the JPEG!
                       pdfObject.dict.set(PDFName.of('ColorSpace'), PDFName.of('DeviceRGB'));
                     }
-
-                    // Update dimensions via embedJpg for safety
-                    const newImage = await pdfDoc.embedJpg(compressedBytes);
-                    const newStream = pdfDoc.context.lookup(newImage.ref);
                     
-                    pdfObject.dict.set(PDFName.of('Width'), newStream.dict.get(PDFName.of('Width')));
-                    pdfObject.dict.set(PDFName.of('Height'), newStream.dict.get(PDFName.of('Height')));
-                    
-                    pdfDoc.context.delete(newImage.ref);
+                    // Width and Height remain unchanged – no update needed
+                    // This ensures the page content stream's transformation matrix
+                    // stays consistent with the image dimensions
                   }
                 }
               } catch (e) {
@@ -179,14 +177,9 @@ export const compressPdf = async (file, level) => {
       }
     }
 
-    // Save with object streams to optimize structure
-    let pdfBytes;
-    try {
-      pdfBytes = await pdfDoc.save({ useObjectStreams: true });
-    } catch (saveError) {
-      console.warn('Failed to save with object streams, trying normal save', saveError);
-      pdfBytes = await pdfDoc.save();
-    }
+    // Save without object streams for maximum compatibility with
+    // cloud storage thumbnail renderers and older PDF viewers
+    const pdfBytes = await pdfDoc.save();
     
     const compressedBlob = new Blob([pdfBytes], { type: 'application/pdf' });
     const compressedFile = new File([compressedBlob], file.name, {
@@ -200,3 +193,4 @@ export const compressPdf = async (file, level) => {
     throw error;
   }
 };
+
