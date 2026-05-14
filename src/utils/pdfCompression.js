@@ -1,9 +1,12 @@
-import { PDFDocument, PDFName, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFRawStream, decodePDFRawStream, JpegEmbedder } from 'pdf-lib';
 
+/**
+ * Convert a canvas to a JPEG Blob at the specified quality.
+ */
 const canvasToBlob = (canvas, quality) => new Promise((resolve, reject) => {
   canvas.toBlob(
-    (newBlob) => {
-      if (newBlob) resolve(newBlob);
+    (blob) => {
+      if (blob) resolve(blob);
       else reject(new Error('Canvas to Blob failed'));
     },
     'image/jpeg',
@@ -12,11 +15,10 @@ const canvasToBlob = (canvas, quality) => new Promise((resolve, reject) => {
 });
 
 /**
- * Re-encode a JPEG blob at a lower quality, preserving original dimensions.
- * Canvas always outputs RGB, so the caller MUST update the PDF dictionary's
- * ColorSpace to DeviceRGB and BitsPerComponent to 8 after using this.
+ * Convert an image Blob to a JPEG Uint8Array via canvas re-encoding.
+ * Canvas always outputs RGB, preserving the original pixel dimensions.
  */
-const reencodeJpegBlob = (blob, quality) => {
+const imageToJpegBytes = (blob, quality) => {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(blob);
     const img = new Image();
@@ -25,11 +27,11 @@ const reencodeJpegBlob = (blob, quality) => {
       const canvas = document.createElement('canvas');
       canvas.width = img.width;
       canvas.height = img.height;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(img, 0, 0);
+      canvas.getContext('2d').drawImage(img, 0, 0);
       try {
-        const result = await canvasToBlob(canvas, quality);
-        resolve(result);
+        const jpegBlob = await canvasToBlob(canvas, quality);
+        const arrayBuf = await jpegBlob.arrayBuffer();
+        resolve(new Uint8Array(arrayBuf));
       } catch (err) {
         reject(err);
       }
@@ -43,10 +45,38 @@ const reencodeJpegBlob = (blob, quality) => {
 };
 
 /**
- * Check if a Uint8Array starts with the JPEG SOI marker (0xFF 0xD8).
+ * Convert raw pixel data (from a FlateDecode image) to JPEG bytes via canvas.
  */
-const isValidJpeg = (bytes) => {
-  return bytes.length > 2 && bytes[0] === 0xFF && bytes[1] === 0xD8;
+const pixelsToJpegBytes = async (rawBytes, width, height, isRGB, quality) => {
+  const rgba = new Uint8ClampedArray(width * height * 4);
+
+  if (isRGB) {
+    for (let i = 0, j = 0; i < width * height * 3; i += 3, j += 4) {
+      rgba[j] = rawBytes[i];
+      rgba[j + 1] = rawBytes[i + 1];
+      rgba[j + 2] = rawBytes[i + 2];
+      rgba[j + 3] = 255;
+    }
+  } else {
+    // Grayscale
+    for (let i = 0, j = 0; i < width * height; i++, j += 4) {
+      const v = rawBytes[i];
+      rgba[j] = v;
+      rgba[j + 1] = v;
+      rgba[j + 2] = v;
+      rgba[j + 3] = 255;
+    }
+  }
+
+  const imageData = new ImageData(rgba, width, height);
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  canvas.getContext('2d').putImageData(imageData, 0, 0);
+
+  const jpegBlob = await canvasToBlob(canvas, quality);
+  const arrayBuf = await jpegBlob.arrayBuffer();
+  return new Uint8Array(arrayBuf);
 };
 
 export const compressPdf = async (file, level) => {
@@ -65,152 +95,104 @@ export const compressPdf = async (file, level) => {
     if (level === 'medium' || level === 'extreme') {
       const quality = level === 'extreme' ? 0.3 : 0.6;
 
-      const enumerateObjects = pdfDoc.context.enumerateIndirectObjects();
-      
-      for (const [ref, pdfObject] of enumerateObjects) {
-        if (pdfObject instanceof PDFRawStream) {
-          const dict = pdfObject.dict;
-          const subtype = dict.lookup(PDFName.of('Subtype'));
-          
-          if (subtype === PDFName.of('Image')) {
-            const filter = dict.lookup(PDFName.of('Filter'));
-            
-            // Only handle SINGLE filter images.
-            // Filter chains (PDFArray with multiple entries) can corrupt data
-            // if we only account for one filter.
-            if (!(filter instanceof PDFName)) continue;
+      // Phase 1: Collect all image replacements
+      const replacements = []; // { ref, jpegBytes }
 
-            const isDCT = filter === PDFName.of('DCTDecode');
-            const isFlate = filter === PDFName.of('FlateDecode');
+      const allObjects = pdfDoc.context.enumerateIndirectObjects();
 
-            if (!isDCT && !isFlate) continue;
+      for (const [ref, pdfObject] of allObjects) {
+        if (!(pdfObject instanceof PDFRawStream)) continue;
 
-            // Read original dimensions – we will preserve these exactly
+        const dict = pdfObject.dict;
+        const subtype = dict.lookup(PDFName.of('Subtype'));
+        if (subtype !== PDFName.of('Image')) continue;
+
+        const filter = dict.lookup(PDFName.of('Filter'));
+        // Only handle single-filter images (skip filter chains)
+        if (!(filter instanceof PDFName)) continue;
+
+        const isDCT = filter === PDFName.of('DCTDecode');
+        const isFlate = filter === PDFName.of('FlateDecode');
+        if (!isDCT && !isFlate) continue;
+
+        try {
+          let jpegBytes;
+
+          if (isDCT) {
+            const bytes = pdfObject.contents;
+
+            // Validate JPEG SOI marker
+            if (bytes.length < 2 || bytes[0] !== 0xFF || bytes[1] !== 0xD8) continue;
+
+            // Skip CMYK
+            const csObj = dict.lookup(PDFName.of('ColorSpace'));
+            let csName = csObj;
+            if (csObj && csObj.constructor.name === 'PDFArray') {
+              csName = csObj.lookup(0);
+            }
+            if (csName === PDFName.of('DeviceCMYK')) continue;
+
+            const blob = new Blob([bytes], { type: 'image/jpeg' });
+            jpegBytes = await imageToJpegBytes(blob, quality);
+
+          } else if (isFlate) {
+            const colorSpaceObj = dict.lookup(PDFName.of('ColorSpace'));
+            let colorSpace = colorSpaceObj;
+            if (colorSpaceObj && colorSpaceObj.constructor.name === 'PDFArray') {
+              colorSpace = colorSpaceObj.lookup(0);
+            }
+
+            const bpcObj = dict.lookup(PDFName.of('BitsPerComponent'));
+            const bpc = bpcObj ? bpcObj.value : undefined;
+
+            if (bpc !== 8) continue;
+            if (colorSpace !== PDFName.of('DeviceRGB') && colorSpace !== PDFName.of('DeviceGray')) continue;
+
             const widthObj = dict.lookup(PDFName.of('Width'));
             const heightObj = dict.lookup(PDFName.of('Height'));
             if (!widthObj || !heightObj) continue;
-            const origWidth = widthObj.value ? widthObj.value : widthObj;
-            const origHeight = heightObj.value ? heightObj.value : heightObj;
+            const width = widthObj.value || widthObj;
+            const height = heightObj.value || heightObj;
 
-            try {
-              let compressedBlob;
+            const isRGB = colorSpace === PDFName.of('DeviceRGB');
+            const expectedLen = width * height * (isRGB ? 3 : 1);
 
-              if (isDCT) {
-                // --- JPEG image ---
-                const bytes = pdfObject.contents;
-                
-                // Validate it's actually JPEG data
-                if (!isValidJpeg(bytes)) {
-                  console.warn('Image marked as DCTDecode but does not start with JPEG SOI marker, skipping');
-                  continue;
-                }
+            const decodedStream = decodePDFRawStream(pdfObject);
+            const rawBytes = decodedStream.getBytes();
 
-                // Check ColorSpace – skip CMYK (canvas can't handle it properly)
-                const csObj = dict.lookup(PDFName.of('ColorSpace'));
-                let csName = csObj;
-                if (csObj && csObj.constructor.name === 'PDFArray') {
-                  csName = csObj.lookup(0);
-                }
-                if (csName === PDFName.of('DeviceCMYK')) {
-                  console.warn('Skipping CMYK JPEG image – canvas cannot re-encode CMYK');
-                  continue;
-                }
+            if (rawBytes.length < expectedLen) continue;
 
-                const blob = new Blob([bytes], { type: 'image/jpeg' });
-                compressedBlob = await reencodeJpegBlob(blob, quality);
-
-              } else if (isFlate) {
-                // --- FlateDecode (PNG-like) image ---
-                const colorSpaceObj = dict.lookup(PDFName.of('ColorSpace'));
-                let colorSpace = colorSpaceObj;
-                if (colorSpaceObj && colorSpaceObj.constructor.name === 'PDFArray') {
-                  colorSpace = colorSpaceObj.lookup(0);
-                }
-                
-                const bpcObj = dict.lookup(PDFName.of('BitsPerComponent'));
-                const bpc = bpcObj ? bpcObj.value : undefined;
-                
-                // Only handle 8-bit RGB or Grayscale
-                if (bpc !== 8) continue;
-                if (colorSpace !== PDFName.of('DeviceRGB') && colorSpace !== PDFName.of('DeviceGray')) continue;
-
-                const width = typeof origWidth === 'number' ? origWidth : origWidth;
-                const height = typeof origHeight === 'number' ? origHeight : origHeight;
-                
-                const decodedStream = decodePDFRawStream(pdfObject);
-                const rawBytes = decodedStream.getBytes();
-                
-                // Validate byte count matches expected dimensions
-                const isRGB = colorSpace === PDFName.of('DeviceRGB');
-                const expectedBytes = width * height * (isRGB ? 3 : 1);
-                if (rawBytes.length < expectedBytes) {
-                  console.warn(`FlateDecode image data too short (${rawBytes.length} < ${expectedBytes}), skipping`);
-                  continue;
-                }
-
-                const rgba = new Uint8ClampedArray(width * height * 4);
-                
-                if (isRGB) {
-                  for (let i = 0, j = 0; i < width * height * 3; i += 3, j += 4) {
-                    rgba[j] = rawBytes[i];
-                    rgba[j+1] = rawBytes[i+1];
-                    rgba[j+2] = rawBytes[i+2];
-                    rgba[j+3] = 255;
-                  }
-                } else {
-                  for (let i = 0, j = 0; i < width * height; i += 1, j += 4) {
-                    const v = rawBytes[i];
-                    rgba[j] = v;
-                    rgba[j+1] = v;
-                    rgba[j+2] = v;
-                    rgba[j+3] = 255;
-                  }
-                }
-                
-                const imageData = new ImageData(rgba, width, height);
-                const canvas = document.createElement('canvas');
-                canvas.width = width;
-                canvas.height = height;
-                canvas.getContext('2d').putImageData(imageData, 0, 0);
-                
-                compressedBlob = await canvasToBlob(canvas, quality);
-              }
-
-              if (compressedBlob) {
-                const compressedBytes = new Uint8Array(await compressedBlob.arrayBuffer());
-                
-                // Only replace if it actually saves space
-                if (compressedBytes.length < pdfObject.contents.length) {
-                  // Replace stream contents
-                  pdfObject.contents = compressedBytes;
-                  pdfObject.dict.set(PDFName.of('Length'), pdfDoc.context.obj(compressedBytes.length));
-                  
-                  // CRITICAL: Canvas always outputs RGB JPEG.
-                  // We MUST update ALL relevant dictionary entries to match:
-                  pdfObject.dict.set(PDFName.of('Filter'), PDFName.of('DCTDecode'));
-                  pdfObject.dict.set(PDFName.of('ColorSpace'), PDFName.of('DeviceRGB'));
-                  pdfObject.dict.set(PDFName.of('BitsPerComponent'), pdfDoc.context.obj(8));
-                  pdfObject.dict.delete(PDFName.of('DecodeParms'));
-                  // Remove SMask/Mask if present – JPEG doesn't support transparency
-                  // and stale masks with wrong dimensions will corrupt rendering
-                  pdfObject.dict.delete(PDFName.of('SMask'));
-                  
-                  // Width and Height remain unchanged – they match the canvas output
-                  // since we render at original dimensions
-                }
-              }
-            } catch (e) {
-              console.warn('Failed to compress an image stream in PDF, skipping', e);
-            }
+            jpegBytes = await pixelsToJpegBytes(rawBytes, width, height, isRGB, quality);
           }
+
+          if (jpegBytes && jpegBytes.length < pdfObject.contents.length) {
+            replacements.push({ ref, jpegBytes });
+          }
+        } catch (e) {
+          console.warn('Failed to process image, skipping:', e);
+        }
+      }
+
+      // Phase 2: Apply replacements using JpegEmbedder.
+      // JpegEmbedder.embedIntoContext(context, ref) will:
+      //   1. Create a properly structured XObject stream with correct
+      //      Width, Height, ColorSpace, BitsPerComponent, Filter
+      //   2. Call context.assign(ref, stream) to place it at our ref
+      // This replaces the old image object at the same ref, so all
+      // page content streams automatically use the new image.
+      for (const { ref, jpegBytes } of replacements) {
+        try {
+          const embedder = await JpegEmbedder.for(jpegBytes);
+          await embedder.embedIntoContext(pdfDoc.context, ref);
+        } catch (e) {
+          console.warn('Failed to embed replacement image:', e);
         }
       }
     }
 
-    // Save without object streams for maximum compatibility with
-    // cloud storage thumbnail renderers and older PDF viewers
+    // Save with standard settings for maximum compatibility
     const pdfBytes = await pdfDoc.save();
-    
+
     const compressedBlob = new Blob([pdfBytes], { type: 'application/pdf' });
     const compressedFile = new File([compressedBlob], file.name, {
       type: 'application/pdf',
@@ -223,4 +205,3 @@ export const compressPdf = async (file, level) => {
     throw error;
   }
 };
-
