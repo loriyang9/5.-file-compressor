@@ -100,12 +100,42 @@ export const compressPdf = async (file, level) => {
 
       const allObjects = pdfDoc.context.enumerateIndirectObjects();
 
+      // Pre-scan: collect refs that are used as SMask by other images.
+      // These mask images must not be touched — replacing them would
+      // break the transparency of the parent image.
+      const smaskRefs = new Set();
+      for (const [, obj] of allObjects) {
+        if (!(obj instanceof PDFRawStream)) continue;
+        const d = obj.dict;
+        const st = d.lookup(PDFName.of('Subtype'));
+        if (st !== PDFName.of('Image')) continue;
+        const sm = d.lookup(PDFName.of('SMask'));
+        if (sm) smaskRefs.add(sm.toString());
+      }
+
       for (const [ref, pdfObject] of allObjects) {
         if (!(pdfObject instanceof PDFRawStream)) continue;
 
         const dict = pdfObject.dict;
         const subtype = dict.lookup(PDFName.of('Subtype'));
         if (subtype !== PDFName.of('Image')) continue;
+
+        // Skip images that ARE masks (ImageMask = true)
+        const imageMask = dict.lookup(PDFName.of('ImageMask'));
+        if (imageMask && imageMask.value === true) continue;
+
+        // Skip images that are USED AS SMask by another image
+        if (smaskRefs.has(ref.toString())) continue;
+
+        // Skip images that HAVE a soft mask (SMask) — these rely on
+        // transparency.  Converting to JPEG drops the alpha channel,
+        // causing hidden layers (e.g. decorative lines) to bleed through.
+        const smask = dict.lookup(PDFName.of('SMask'));
+        if (smask) continue;
+
+        // Skip images that HAVE a hard mask (Mask array or ref)
+        const mask = dict.lookup(PDFName.of('Mask'));
+        if (mask) continue;
 
         const filter = dict.lookup(PDFName.of('Filter'));
         // Only handle single-filter images (skip filter chains)
